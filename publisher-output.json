@@ -1,0 +1,1 @@
+{"statusCode":200,"headers":{"Content-Type":"application/json"},"body":"{\"message\":\"Coupon event published to Kinesis\",\"shardId\":\"shardId-000000000002\",\"sequenceNumber\":\"49680755896357952754073811768306579815025486827217748002\"}"}

@@ -1,0 +1,241 @@
+//Restart LocalStack with a clean state and check it is running
+unset AWS_ENDPOINT_URL
+lstk stop
+lstk start
+lstk status
+
+//Point the AWS CLI at LocalStack, turn off the pager and confirm the connection
+export AWS_ENDPOINT_URL=http://localhost:4566
+export AWS_PAGER=""
+aws sts get-caller-identity
+
+//Go to the project folder
+mkdir -p ~/workspace/tech2451/project5 && cd ~/workspace/tech2451/project5 && pwd
+
+//Requirement 1: create the Kinesis stream coupons with 5 shards and check it
+aws kinesis create-stream --stream-name coupons --shard-count 5
+aws kinesis describe-stream-summary --stream-name coupons --query 'StreamDescriptionSummary.[StreamName,StreamStatus,OpenShardCount]'
+
+//Create the trust policy and the IAM role for the Lambda functions
+cat > trust-policy.json <<'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Service": "lambda.amazonaws.com" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+aws iam create-role --role-name coupons_lambda_role --assume-role-policy-document file://trust-policy.json --query 'Role.Arn' --output text
+
+//Attach least privilege permissions to the role (Kinesis, SNS, logs)
+cat > lambda-permissions.json <<'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["kinesis:PutRecord", "kinesis:PutRecords"],
+      "Resource": "arn:aws:kinesis:us-east-1:000000000000:stream/coupons"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "sns:Publish",
+      "Resource": "arn:aws:sns:us-east-1:000000000000:coupons"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+aws iam put-role-policy --role-name coupons_lambda_role --policy-name coupons_lambda_permissions --policy-document file://lambda-permissions.json
+aws iam list-role-policies --role-name coupons_lambda_role
+
+//Requirements 2 and 3: write the coupons_event_publisher Lambda code
+cat > coupons_event_publisher.mjs <<'EOF'
+import { KinesisClient, PutRecordCommand } from "@aws-sdk/client-kinesis";
+
+const STREAM_NAME = process.env.STREAM_NAME ?? "coupons";
+const kinesis = new KinesisClient({});
+
+export const handler = async (event) => {
+  let coupon;
+  try {
+    coupon = JSON.parse(event.body ?? "{}");
+  } catch {
+    return response(400, { error: "Body must be valid JSON" });
+  }
+
+  if (!coupon.id) {
+    return response(400, { error: "Coupon 'id' is required" });
+  }
+
+  const result = await kinesis.send(
+    new PutRecordCommand({
+      StreamName: STREAM_NAME,
+      Data: Buffer.from(JSON.stringify(coupon)),
+      PartitionKey: String(coupon.id),
+    })
+  );
+
+  return response(200, {
+    message: "Coupon event published to Kinesis",
+    shardId: result.ShardId,
+    sequenceNumber: result.SequenceNumber,
+  });
+};
+
+const response = (statusCode, body) => ({
+  statusCode,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+EOF
+node --check coupons_event_publisher.mjs && echo "OK"
+
+//Package and deploy the coupons_event_publisher Lambda
+zip -q coupons_event_publisher.zip coupons_event_publisher.mjs
+aws lambda create-function --function-name coupons_event_publisher --runtime nodejs22.x --handler coupons_event_publisher.handler --role arn:aws:iam::000000000000:role/coupons_lambda_role --zip-file fileb://coupons_event_publisher.zip --environment "Variables={STREAM_NAME=coupons}" --query 'FunctionArn' --output text
+aws lambda wait function-active-v2 --function-name coupons_event_publisher
+aws lambda get-function --function-name coupons_event_publisher --query 'Configuration.[State,Runtime,Handler]'
+
+//Test the coupons_event_publisher Lambda directly
+aws lambda invoke --function-name coupons_event_publisher --cli-binary-format raw-in-base64-out --payload '{"body": "{\"id\": \"C001\", \"code\": \"SAVE20\", \"discount\": 20}"}' publisher-output.json > /dev/null
+cat publisher-output.json; echo
+
+//Requirement 4: create the SNS topic coupons
+aws sns create-topic --name coupons --query 'TopicArn' --output text
+
+//Requirement 5: attach a topic policy that only allows the email protocol
+cat > sns-topic-policy.json <<'EOF'
+{
+  "Version": "2012-10-17",
+  "Id": "coupons-email-only-policy",
+  "Statement": [
+    {
+      "Sid": "AllowAccountOwnerAccess",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::000000000000:root" },
+      "Action": ["sns:Publish", "sns:Subscribe", "sns:GetTopicAttributes", "sns:SetTopicAttributes", "sns:ListSubscriptionsByTopic"],
+      "Resource": "arn:aws:sns:us-east-1:000000000000:coupons"
+    },
+    {
+      "Sid": "DenyNonEmailSubscriptions",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "sns:Subscribe",
+      "Resource": "arn:aws:sns:us-east-1:000000000000:coupons",
+      "Condition": {
+        "StringNotEquals": { "SNS:Protocol": "email" }
+      }
+    }
+  ]
+}
+EOF
+aws sns set-topic-attributes --topic-arn arn:aws:sns:us-east-1:000000000000:coupons --attribute-name Policy --attribute-value file://sns-topic-policy.json
+aws sns get-topic-attributes --topic-arn arn:aws:sns:us-east-1:000000000000:coupons --query 'Attributes.Policy' --output text
+
+//Subscribe an email address to the topic
+aws sns subscribe --topic-arn arn:aws:sns:us-east-1:000000000000:coupons --protocol email --notification-endpoint student@example.com
+aws sns list-subscriptions-by-topic --topic-arn arn:aws:sns:us-east-1:000000000000:coupons --query 'Subscriptions[].[Protocol,Endpoint,SubscriptionArn]'
+
+//Requirements 6 and 7: write the coupons_notification_sender Lambda code
+cat > coupons_notification_sender.mjs <<'EOF'
+import { SNSClient, PublishCommand } from "@aws-sdk/client-sns";
+
+const TOPIC_ARN = process.env.TOPIC_ARN;
+const sns = new SNSClient({});
+
+export const handler = async (event) => {
+  let payload;
+  try {
+    payload = JSON.parse(event.body ?? "{}");
+  } catch {
+    return response(400, { error: "Body must be valid JSON" });
+  }
+
+  const { couponId, message } = payload;
+  if (!couponId || !message) {
+    return response(400, { error: "'couponId' and 'message' are required" });
+  }
+
+  const result = await sns.send(
+    new PublishCommand({
+      TopicArn: TOPIC_ARN,
+      Subject: "A new coupon is available",
+      Message: `A new coupon is available\n\nCoupon ID: ${couponId}\nDetails: ${message}`,
+    })
+  );
+
+  return response(200, {
+    message: "Notification sent",
+    messageId: result.MessageId,
+  });
+};
+
+const response = (statusCode, body) => ({
+  statusCode,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+EOF
+node --check coupons_notification_sender.mjs && echo "OK"
+
+//Package and deploy the coupons_notification_sender Lambda
+zip -q coupons_notification_sender.zip coupons_notification_sender.mjs
+aws lambda create-function --function-name coupons_notification_sender --runtime nodejs22.x --handler coupons_notification_sender.handler --role arn:aws:iam::000000000000:role/coupons_lambda_role --zip-file fileb://coupons_notification_sender.zip --environment "Variables={TOPIC_ARN=arn:aws:sns:us-east-1:000000000000:coupons}" --query 'FunctionArn' --output text
+aws lambda wait function-active-v2 --function-name coupons_notification_sender
+aws lambda get-function --function-name coupons_notification_sender --query 'Configuration.[State,Runtime,Handler]'
+
+//Test the coupons_notification_sender Lambda directly
+aws lambda invoke --function-name coupons_notification_sender --cli-binary-format raw-in-base64-out --payload '{"body": "{\"couponId\": \"C001\", \"message\": \"20% off all items this week\"}"}' sender-output.json > /dev/null
+cat sender-output.json; echo
+
+//Create the REST API and the resources /coupons/events and /coupons/notifications
+API_ID=$(aws apigateway create-rest-api --name coupons_api --query 'id' --output text)
+ROOT_ID=$(aws apigateway get-resources --rest-api-id $API_ID --query 'items[?path==`/`].id' --output text)
+COUPONS_ID=$(aws apigateway create-resource --rest-api-id $API_ID --parent-id $ROOT_ID --path-part coupons --query 'id' --output text)
+EVENTS_ID=$(aws apigateway create-resource --rest-api-id $API_ID --parent-id $COUPONS_ID --path-part events --query 'id' --output text)
+NOTIFY_ID=$(aws apigateway create-resource --rest-api-id $API_ID --parent-id $COUPONS_ID --path-part notifications --query 'id' --output text)
+aws apigateway get-resources --rest-api-id $API_ID --query 'items[].path'
+
+//Connect POST /coupons/events to coupons_event_publisher
+aws apigateway put-method --rest-api-id $API_ID --resource-id $EVENTS_ID --http-method POST --authorization-type NONE > /dev/null
+aws apigateway put-integration --rest-api-id $API_ID --resource-id $EVENTS_ID --http-method POST --type AWS_PROXY --integration-http-method POST --uri arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:000000000000:function:coupons_event_publisher/invocations --query 'type' --output text
+aws lambda add-permission --function-name coupons_event_publisher --statement-id apigateway-events-post --action lambda:InvokeFunction --principal apigateway.amazonaws.com --source-arn "arn:aws:execute-api:us-east-1:000000000000:$API_ID/*/POST/coupons/events" --query 'Statement' --output text
+
+//Connect POST /coupons/notifications to coupons_notification_sender
+aws apigateway put-method --rest-api-id $API_ID --resource-id $NOTIFY_ID --http-method POST --authorization-type NONE > /dev/null
+aws apigateway put-integration --rest-api-id $API_ID --resource-id $NOTIFY_ID --http-method POST --type AWS_PROXY --integration-http-method POST --uri arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:000000000000:function:coupons_notification_sender/invocations --query 'type' --output text
+aws lambda add-permission --function-name coupons_notification_sender --statement-id apigateway-notifications-post --action lambda:InvokeFunction --principal apigateway.amazonaws.com --source-arn "arn:aws:execute-api:us-east-1:000000000000:$API_ID/*/POST/coupons/notifications" --query 'Statement' --output text
+
+//Deploy the API to the dev stage
+aws apigateway create-deployment --rest-api-id $API_ID --stage-name dev --query 'id' --output text
+BASE_URL="http://localhost:4566/_aws/execute-api/$API_ID/dev"
+echo "BASE_URL=$BASE_URL"
+
+//Test: send a coupon event through API Gateway to Kinesis
+curl -s -X POST "$BASE_URL/coupons/events" -H "Content-Type: application/json" -d '{"id": "C002", "code": "WINTER15", "discount": 15}'; echo
+
+//Read the records back from all 5 shards of the stream
+for SHARD in $(aws kinesis list-shards --stream-name coupons --query 'Shards[].ShardId' --output text); do
+  ITERATOR=$(aws kinesis get-shard-iterator --stream-name coupons --shard-id $SHARD --shard-iterator-type TRIM_HORIZON --query 'ShardIterator' --output text)
+  for DATA in $(aws kinesis get-records --shard-iterator "$ITERATOR" --query 'Records[].Data' --output text); do
+    echo "$SHARD: $(echo $DATA | base64 --decode)"
+  done
+done
+
+//Test: send a notification through API Gateway to SNS
+curl -s -X POST "$BASE_URL/coupons/notifications" -H "Content-Type: application/json" -d '{"couponId": "C002", "message": "15% off winter collection"}'; echo
+
+//View the emails captured by LocalStack
+curl -s http://localhost:4566/_aws/ses | python3 -m json.tool
+
+//List the project files
+ls -1

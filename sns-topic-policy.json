@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Id": "coupons-email-only-policy",
+  "Statement": [
+    {
+      "Sid": "AllowAccountOwnerAccess",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::000000000000:root" },
+      "Action": ["sns:Publish", "sns:Subscribe", "sns:GetTopicAttributes", "sns:SetTopicAttributes", "sns:ListSubscriptionsByTopic"],
+      "Resource": "arn:aws:sns:us-east-1:000000000000:coupons"
+    },
+    {
+      "Sid": "DenyNonEmailSubscriptions",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "sns:Subscribe",
+      "Resource": "arn:aws:sns:us-east-1:000000000000:coupons",
+      "Condition": {
+        "StringNotEquals": { "SNS:Protocol": "email" }
+      }
+    }
+  ]
+}
